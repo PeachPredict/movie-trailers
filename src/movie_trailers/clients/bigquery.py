@@ -38,6 +38,34 @@ def _dedupe_by_keys(
     return list(seen.values())
 
 
+def _staging_schema(
+    rows: Sequence[dict[str, Any]], target_schema: Sequence[bigquery.SchemaField]
+) -> list[bigquery.SchemaField]:
+    """Explicit staging schema for partial-update dicts.
+
+    Target columns keep the target's type; autodetect would load an all-NULL column as
+    STRING, which can't be assigned to an INT64/FLOAT64 target. Staging-only columns
+    (e.g. `captured_at`) are typed from their values.
+    """
+    target = {f.name: f for f in target_schema}
+    schema: list[bigquery.SchemaField] = []
+    for name in dict.fromkeys(k for r in rows for k in r):
+        if name in target:
+            f = target[name]
+            mode = "REPEATED" if f.mode == "REPEATED" else "NULLABLE"
+            schema.append(bigquery.SchemaField(name, f.field_type, mode=mode, fields=f.fields))
+            continue
+        value = next((r[name] for r in rows if r.get(name) is not None), None)
+        if isinstance(value, datetime):
+            bq_type = "TIMESTAMP"
+        elif isinstance(value, str):
+            bq_type = "STRING"
+        else:
+            raise TypeError(f"can't type staging-only column {name!r} from {value!r}")
+        schema.append(bigquery.SchemaField(name, bq_type))
+    return schema
+
+
 class BigQueryClient:
     """Thin wrapper that MERGEs pydantic rows into a target table via staging."""
 
@@ -159,7 +187,7 @@ class BigQueryClient:
         load_cfg = bigquery.LoadJobConfig(
             source_format=bigquery.SourceFormat.NEWLINE_DELIMITED_JSON,
             write_disposition=bigquery.WriteDisposition.WRITE_TRUNCATE,
-            autodetect=True,
+            schema=_staging_schema(rows, self._client.get_table(target_ref).schema),
         )
         ndjson = "\n".join(_dump_json_line(_serialize(r)) for r in rows)
         load_job = self._client.load_table_from_file(

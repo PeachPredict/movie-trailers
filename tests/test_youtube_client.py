@@ -134,3 +134,15 @@ def test_search_videos_raises_on_quota_exceeded():
     yt = YouTubeClient(api_key="k")
     with pytest.raises(QuotaExceededError):
         yt.search_videos("x trailer")
+
+
+@respx.mock
+@pytest.mark.parametrize("code", ["xx", "ku", "cn"])
+def test_search_videos_omits_languages_youtube_rejects(code):
+    route = respx.get("https://www.googleapis.com/youtube/v3/search").mock(
+        return_value=httpx.Response(200, json={"items": []})
+    )
+    YouTubeClient(api_key="k").search_videos("x trailer", relevance_language=code, region_code="EG")
+    params = route.calls.last.request.url.params
+    assert "relevanceLanguage" not in params
+    assert params["regionCode"] == "EG"

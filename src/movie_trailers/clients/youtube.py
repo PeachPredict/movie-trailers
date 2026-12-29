@@ -26,6 +26,20 @@ class CommentsResult:
     items: list[dict[str, Any]]
 
 
+# Two-letter codes search.list accepts as `relevanceLanguage`: i18nLanguages.list plus
+# he/nb/tl (checked against the API 2026-12-28). Others (TMDB's xx, cn, ku, ...) get a 400.
+RELEVANCE_LANGUAGES = frozenset(
+    [
+        "af", "am", "ar", "as", "az", "be", "bg", "bn", "bs", "ca", "cs", "da", "de", "el",
+        "en", "es", "et", "eu", "fa", "fi", "fr", "gl", "gu", "he", "hi", "hr", "hu", "hy",
+        "id", "is", "it", "iw", "ja", "ka", "kk", "km", "kn", "ko", "ky", "lo", "lt", "lv",
+        "mk", "ml", "mn", "mr", "ms", "my", "nb", "ne", "nl", "no", "or", "pa", "pl", "pt",
+        "ro", "ru", "si", "sk", "sl", "sq", "sr", "sv", "sw", "ta", "te", "th", "tl", "tr",
+        "uk", "ur", "uz", "vi", "zh", "zu",
+    ]
+)
+
+
 class YouTubeClient:
     """YouTube Data API v3 client with a per-process quota counter.
 
@@ -145,6 +159,7 @@ class YouTubeClient:
         """search.list for videos by relevance. Costs 100 units — 100x videos.list.
 
         `published_after` is RFC 3339 (e.g. "2026-01-01T00:00:00Z").
+        `relevance_language` is only a ranking hint, so codes YouTube rejects are omitted.
         """
         params: dict[str, Any] = {
             "part": "snippet",
@@ -155,7 +170,7 @@ class YouTubeClient:
         }
         if published_after:
             params["publishedAfter"] = published_after
-        if relevance_language:
+        if relevance_language in RELEVANCE_LANGUAGES:
             params["relevanceLanguage"] = relevance_language
         if region_code:
             params["regionCode"] = region_code

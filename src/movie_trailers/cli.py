@@ -199,9 +199,10 @@ def run_daily(
 
         # Prediction log: record new trailer-due calls + resolve past ones.
         # Private, read-mostly, no posting — builds the track record daily so the
-        # weekly digest can report an unbiased hit rate.
+        # weekly digest can report an unbiased hit rate. Nothing below depends on it, so
+        # a failure here lets the outcome phases run and fails the run at the end.
         if not skip_predictions:
-            with _phase(run_id, "predictions", log_rows) as ctx:
+            with _phase(run_id, "predictions", log_rows, reraise=False) as ctx:
                 from movie_trailers.content.findings import detect_findings
                 from movie_trailers.content.predictions import (
                     record_opening_tier,
@@ -281,7 +282,12 @@ def run_daily(
         tmdb.close()
         youtube.close()
 
-    log.info("run.end", run_id=run_id, quota_total=youtube.quota_units_used)
+    failed = [r.phase for r in log_rows if r.errors]
+    log.info(
+        "run.end", run_id=run_id, quota_total=youtube.quota_units_used, failed_phases=failed
+    )
+    if failed:
+        raise typer.Exit(code=1)
 
 
 @app.command("backfill-trailers")
@@ -429,7 +435,11 @@ class _PhaseCtx(dict):  # type: ignore[type-arg]
 
 
 @contextmanager
-def _phase(run_id: str, phase: str, log_rows: list[DailyRunLogRow]):
+def _phase(
+    run_id: str, phase: str, log_rows: list[DailyRunLogRow], *, reraise: bool = True
+):
+    """Time and log one phase. With `reraise=False` a failure is recorded in `log_rows`
+    but the run continues; `run_daily` still exits non-zero at the end."""
     started = datetime.now(UTC)
     ctx = _PhaseCtx()
     errors = 0
@@ -439,7 +449,8 @@ def _phase(run_id: str, phase: str, log_rows: list[DailyRunLogRow]):
     except Exception as exc:
         errors = 1
         log.exception("phase.failed", run_id=run_id, phase=phase, error=str(exc))
-        raise
+        if reraise:
+            raise
     finally:
         log_rows.append(
             DailyRunLogRow(
