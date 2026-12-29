@@ -38,3 +38,14 @@ def test_predictions_failure_does_not_block_box_office(monkeypatch, fails):
     assert result.exit_code == (1 if fails else 0)
     logged = {r.phase: r.errors for r in bq.merge_rows.call_args.kwargs["rows"]}
     assert logged == {"predictions": int(fails), "box_office": 0}
+
+
+def test_api_keys_never_reach_the_logs(capsys):
+    import logging
+
+    cli._configure_logging(verbose=True)
+    assert not logging.getLogger("httpx").isEnabledFor(logging.INFO)
+    url = "https://x.test/?apikey=SECRET1&i=tt1 https://y.test/3?api_key=SECRET2 https://z.test/v3?q=a&key=SECRET3'"
+    cli.log.warning("omdb.failed", error=url, monkey="a")
+    out = capsys.readouterr().out
+    assert "SECRET" not in out and "i=tt1" in out and out.count("***") == 3

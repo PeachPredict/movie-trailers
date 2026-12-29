@@ -12,7 +12,9 @@ phase keeps volume minimal and identifies itself:
 - every page is **verified** before it is trusted: its theatrical release date within ±10
   days of ours and a top-cast / director name from `credits` in its Cast & Crew block
   (same idea as the YouTube-search filter). Verification failures are cached in
-  `sacnilk_pages` so a title is retried weekly, not daily.
+  `sacnilk_pages` so a title is retried weekly, not daily;
+- if a run reads `DRIFT_MIN_PAGES`+ live pages and gets no figure from any of them, the site
+  has changed: `SacnilkLayoutChanged` fails the phase, and nothing is cached or written.
 
 Rows (`source='sacnilk'`): cumulative `IN/india_net_inr`, `IN/india_gross_inr`,
 `IN/overseas_gross_inr`, `WW/worldwide_gross_inr` (period_end = today) and one
@@ -28,6 +30,7 @@ import urllib.robotparser
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from typing import Any
+from urllib.parse import unquote
 
 import httpx
 import structlog
@@ -45,10 +48,15 @@ INDEX_PATHS = ("/latest-boxoffice-collection", "/entertainmenttopbar/Recent_Movi
 RELEASE_TOLERANCE_DAYS = 10
 DAILY_REFRESH_UNTIL_DAYS = 30  # after this many days past release, refresh weekly
 RETRY_FAILED_DAYS = 7
+DRIFT_MIN_PAGES = 20  # a normal run matches about half of the live pages
 _BO_FIELDS = list(BoxOfficeObservationRow.model_fields.keys())
 _PAGE_FIELDS = list(SacnilkPageRow.model_fields.keys())
 _MONTHS = {m: i for i, m in enumerate(
     ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"], 1)}
+
+
+class SacnilkLayoutChanged(Exception):
+    """Plenty of live pages but not one usable figure: the parser no longer fits the site."""
 
 
 class SacnilkBlocked(Exception):
@@ -81,7 +89,7 @@ def money_inr(num: str, unit: str | None) -> float:
     return n
 
 
-_MONEY = r"₹\s*([\d,]+(?:\.\d+)?)\s*(Cr|Crore|Crores|Lakh|Lakhs|L|K)?"
+_MONEY = r"₹\s*([\d,]+(?:\.\d+)?)\s*\|?\s*(?:(Crores?|Cr|Lakhs?|L|K)\b)?"
 
 
 def _flatten(html: str) -> str:
@@ -91,8 +99,8 @@ def _flatten(html: str) -> str:
 
 
 def _label_money(text: str, label: str) -> float | None:
-    """First '₹X Cr' after `label` (within a few tokens) in the flattened text."""
-    m = re.search(re.escape(label) + r"\s*:?\s*\|?\s*(?:\|\s*)?" + _MONEY, text)
+    """'₹X Cr' right after `label` in the flattened text (the unit may be its own token)."""
+    m = re.search(re.escape(label) + r"\s*:?\s*\|?\s*" + _MONEY, text, flags=re.I)
     return money_inr(m.group(1), m.group(2)) if m else None
 
 
@@ -109,41 +117,77 @@ def parse_day(s: str, *, year_hint: int | None) -> date | None:
         return None
 
 
-def parse_sacnilk_page(html: str, *, year_hint: int | None = None) -> SacnilkFigures:
-    """Figures from a sacnilk.com/movie/<slug> page. Unknown/absent values stay None."""
-    text = _flatten(html)
-    f = SacnilkFigures(
-        india_net_inr=_label_money(text, "India Net"),
-        india_gross_inr=_label_money(text, "India Gross") or _label_money(text, "Total Gross"),
-        overseas_inr=_label_money(text, "Overseas"),
-        worldwide_inr=_label_money(text, "Worldwide"),
+def _summary(text: str) -> str:
+    """The 'Box office so far' block: worldwide, India net, India gross, overseas."""
+    i = text.find("Box office so far")
+    return text[i : i + 600] if i >= 0 else ""
+
+
+def _daily_net(html: str, *, release: date | None, year_hint: int | None) -> list[tuple[date, float]]:
+    """Per-day India net from the all-languages table (the per-language tables that follow
+    have the same shape but 'Hindi net', 'Tamil net', ... headers)."""
+    table = next(
+        (t for t in re.findall(r"<table.*?</table>", html, flags=re.S)
+         if re.search(r"<th[^>]*>\s*India net\s*</th>", t, flags=re.I)),
+        None,
     )
+    out: list[tuple[date, float]] = []
+    for row in re.findall(r"<tr\b.*?</tr>", table or "", flags=re.S):
+        m = re.search(
+            r">\s*Day\s+\d+\s*</(?:a|b)>\s*<span class=\"sub\">\s*(?:[A-Za-z]{3}\s+)?(\d{1,2}\s+[A-Za-z]{3}[a-z]*(?:\s+\d{4})?)"
+            r".*?</td>\s*<td[^>]*>\s*" + _MONEY,
+            row, flags=re.S,
+        )
+        if not m:
+            continue  # header, 'Week N' subtotal, or a day with no figure yet
+        last = out[-1][0] if out else None
+        anchor = last or release
+        day = parse_day(m.group(1), year_hint=anchor.year if anchor else year_hint)
+        if day and last and day < last:  # "1 Jan" after "31 Dec"
+            day = day.replace(year=day.year + 1)
+        elif day and not last and release and abs((day - release).days) > 180:
+            day = day.replace(year=day.year + (1 if day < release else -1))
+        if day:
+            out.append((day, money_inr(m.group(2), m.group(3))))
+    return out
+
+
+def parse_sacnilk_page(html: str, *, year_hint: int | None = None) -> SacnilkFigures:
+    """Figures from a sacnilk.com/movie/<slug> page (layout since Nov 2026).
+
+    Unknown/absent values stay None. 'Total Gross' in Quick Stats is the *worldwide*
+    gross; India gross only appears in the 'Box office so far' block.
+    """
+    text = _flatten(html)
+    summary = _summary(text)
+    i = text.find("Quick Stats")
+    quick = text[i : i + 400] if i >= 0 else ""
+
+    def first(*found: float | None) -> float | None:
+        return next((v for v in found if v is not None), None)
+
+    f = SacnilkFigures(
+        india_net_inr=first(_label_money(summary, "India net"), _label_money(quick, "India Net")),
+        india_gross_inr=_label_money(summary, "India gross"),
+        overseas_inr=first(_label_money(summary, "Overseas"), _label_money(quick, "Overseas")),
+        worldwide_inr=_label_money(quick, "Total Gross"),
+    )
+    m = re.search(r"Worldwide gross[^|]*\|\s*" + _MONEY, summary)
+    if m:
+        f.worldwide_inr = money_inr(m.group(1), m.group(2))
     m = re.search(r"Theatrical Release\s*:?\s*\|?\s*(\d{1,2}\s+[A-Za-z]{3}[a-z]*\.?\s+\d{4})", text)
     if m:
         rd = parse_day(m.group(1), year_hint=year_hint)
         f.release_date = rd if rd and rd.year >= 1980 else None  # '01 Jan 1970' = unset
-    # Cast & Crew: names are /tag/<Name_With_Underscores> links inside that section.
-    i = html.find("Cast &amp; Crew")
-    i = i if i >= 0 else html.find("Cast & Crew")
-    if i >= 0:
-        block = html[i : i + 20000]
+    # Cast & Crew: names are /person/<Name_With_Underscores> links inside that section.
+    m = re.search(r"Cast (?:&amp;|&) Crew\s*</h", html)
+    if m:
+        block = html[m.start() : m.start() + 40000].split("Quick Stats")[0]
         f.people = list(dict.fromkeys(
-            html_lib.unescape(n).replace("_", " ")
-            for n in re.findall(r'href="(?:https?://www\.sacnilk\.com)?/tag/([^"/?#]+)"', block)
+            unquote(html_lib.unescape(n)).replace("_", " ")
+            for n in re.findall(r'href="(?:https?://www\.sacnilk\.com)?/person/([^"/?#]+)"', block)
         ))
-    # Day-wise net: <span class="dw-d">Day 1</span><span class="dw-dt">9 Oct 2026</span><span class="dw-net">₹0.01 Cr</span>
-    year = (f.release_date.year if f.release_date else year_hint)
-    last: date | None = None
-    for _d, when, num, unit in re.findall(
-        r'class="dw-d">\s*Day\s+(\d+)\s*<.*?class="dw-dt">\s*([^<]+?)\s*<.*?class="dw-net">\s*' + _MONEY,
-        html, flags=re.S,
-    ):
-        day = parse_day(when, year_hint=(last.year if last else year))
-        if day and last and day < last:  # "10 Oct" after "31 Dec": year rolled over
-            day = day.replace(year=day.year + 1)
-        if day:
-            f.daily_net_inr.append((day, money_inr(num, unit)))
-            last = day
+    f.daily_net_inr = _daily_net(html, release=f.release_date, year_hint=year_hint)
     return f
 
 
@@ -292,6 +336,14 @@ def run_sacnilk(
     finally:
         if own:
             client.close()
+
+    live = [p for p in pages if p.status != "not_found"]
+    if len(live) >= DRIFT_MIN_PAGES and not rows:
+        # Not caching these keeps the 'matched' titles due, so a fixed parser picks them up.
+        matched = sum(1 for p in live if p.status == "matched")
+        raise SacnilkLayoutChanged(
+            f"{len(live)} live pages, {matched} matched, 0 figures: the page layout probably changed"
+        )
 
     if pages:
         bq.merge_rows(table="sacnilk_pages", rows=pages, merge_keys=["tmdb_id"],

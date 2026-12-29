@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import re
 import sys
 import uuid
 from contextlib import contextmanager
@@ -43,16 +44,30 @@ def version() -> None:
     typer.echo(__version__)
 
 
+_SECRET_PARAM = re.compile(r"([?&](?:api_?key|key)=)[^&\s'\"]+", re.IGNORECASE)
+
+
+def _redact_secrets(_logger, _method, event: dict) -> dict:
+    """structlog processor: mask API keys in logged URLs (httpx errors quote the full URL)."""
+    return {
+        k: _SECRET_PARAM.sub(r"\1***", v) if isinstance(v, str) else v for k, v in event.items()
+    }
+
+
 def _configure_logging(verbose: bool) -> None:
     logging.basicConfig(
         level=logging.DEBUG if verbose else logging.INFO,
         format="%(message)s",
         stream=sys.stdout,
     )
+    # httpx logs every request URL at INFO, and OMDb/TMDB v3 keys travel in the URL.
+    for name in ("httpx", "httpcore"):
+        logging.getLogger(name).setLevel(logging.WARNING)
     structlog.configure(
         processors=[
             structlog.processors.add_log_level,
             structlog.processors.TimeStamper(fmt="iso"),
+            _redact_secrets,
             structlog.processors.JSONRenderer(),
         ],
         wrapper_class=structlog.make_filtering_bound_logger(
@@ -251,9 +266,10 @@ def run_daily(
                     ctx["notes"] = f"movies={checked} observations={written}"
 
         # Indian box office from Sacnilk's public pages (polite: ≤60 pages/run, 3 s apart,
-        # identified UA, verified against credits). Stops itself on a 403/429/503.
+        # identified UA, verified against credits). Stops itself on a 403/429/503. A failure
+        # (e.g. the site changed its layout) fails the run at the end, after wikipedia.
         if not skip_sacnilk and settings.sacnilk_enabled:
-            with _phase(run_id, "sacnilk", log_rows) as ctx:
+            with _phase(run_id, "sacnilk", log_rows, reraise=False) as ctx:
                 from movie_trailers.pipeline.sacnilk import run_sacnilk
 
                 if not bq.table_exists("sacnilk_pages"):

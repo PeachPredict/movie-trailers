@@ -76,9 +76,8 @@ class YouTubeClient:
         wait=wait_exponential(multiplier=0.5, min=0.5, max=8),
     )
     def _get(self, path: str, params: dict[str, Any]) -> httpx.Response:
-        p = dict(params)
-        p["key"] = self._api_key
-        resp = self._http.get(path, params=p)
+        # Header, not ?key=: httpx puts the URL in its logs and error messages.
+        resp = self._http.get(path, params=params, headers={"X-Goog-Api-Key": self._api_key})
         # Retry on transient. Surface 4xx (except 403 with reason we handle) to caller.
         if resp.status_code in {500, 502, 503, 504}:
             resp.raise_for_status()

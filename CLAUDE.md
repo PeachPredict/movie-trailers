@@ -77,7 +77,9 @@ Cloud Scheduler ──daily 14:00 UTC──▶ Cloud Run Job (mt run-daily)
   ≥3 s apart, identified User-Agent, `robots.txt` re-checked, and every page verified
   (release date ±10 days *and* a top-cast/director name from `credits` in its Cast & Crew
   block) before a number is trusted; `sacnilk_pages` caches matched/unmatched/not-found so
-  failures retry weekly. A 403/429/503 stops the run (`sacnilk.blocked`) — move the phase to
+  failures retry weekly. Reading 20+ live pages without one figure means the site changed
+  layout (it did in Nov 2026): the phase fails with `SacnilkLayoutChanged` and caches nothing.
+  Quick Stats' "Total Gross" is *worldwide*, not India. A 403/429/503 stops the run (`sacnilk.blocked`) — move the phase to
   peach_server then. Rows: `IN/india_net_inr`, `IN/india_gross_inr`, `IN/overseas_gross_inr`,
   `WW/worldwide_gross_inr` (cumulative) and `IN/net_inr_daily` per day.
 - **Wikipedia** (`wikipedia`, all tracked films 7–180 days after release): infobox `gross` /
@@ -157,6 +159,10 @@ Don't add ad-hoc `INSERT` queries — they break idempotency on re-runs.
 
 ## Non-obvious things to know
 
+- **`predictions` and `sacnilk` failures don't stop later phases**, but the run still exits
+  non-zero. A zero-row phase is not an error by itself: check `daily_run_log` notes too.
+- **API keys must stay out of URLs in logs.** YouTube's goes in a header; `httpx` request
+  logging is off and structlog masks `key=`/`apikey=`/`api_key=`.
 - **`trailers` is polymorphic.** A row is either `(content_kind='movie', movie_tmdb_id=...)` OR `(content_kind='tv', tv_tmdb_id=..., tv_season_number=...)`. Exactly one branch is set. The `trailer_stats_daily` and `trailer_comments_snapshots` tables key only on `youtube_video_id` so they work for both.
 - **TMDB `/videos` defaults to English.** Without `include_video_language` it returns only
   `en` videos, silently dropping e.g. every Hindi/Tamil/Malayalam trailer. All three video

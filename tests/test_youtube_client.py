@@ -122,6 +122,8 @@ def test_search_videos_costs_100_units_and_passes_filters():
     assert params["type"] == "video"
     assert params["relevanceLanguage"] == "ta"
     assert params["regionCode"] == "IN"
+    assert "key" not in params  # the URL ends up in logs and error messages
+    assert route.calls.last.request.headers["X-Goog-Api-Key"] == "k"
 
 
 @respx.mock
